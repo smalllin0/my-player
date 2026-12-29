@@ -23,7 +23,7 @@ menu "MyPlayer 组件配置"
     endchoice
 
     config MY_PLAYER_TASK_STACK
-        int "播放任务栈大小（字节）"
+        int "播放任务栈大小（字节）" if MY_PLAYER_DRIVER_TASK
         default 8192
         range 4096 65536
         help
@@ -31,7 +31,7 @@ menu "MyPlayer 组件配置"
             MP3 建议 ≥ 6144；FLAC 或自定义数据源（例如 HTTPS 拉流）建议 ≥ 8192 或更大。
 
     config MY_PLAYER_TASK_PRIORITY
-        int "播放任务优先级"
+        int "播放任务优先级" if MY_PLAYER_DRIVER_TASK
         default 4
         range 0 24
         help
@@ -39,7 +39,7 @@ menu "MyPlayer 组件配置"
             对实时性更敏感的任务（如录音、语音识别）。
 
     config MY_PLAYER_TASK_CORE
-        int "播放任务绑定的 CPU 核（-1 = 不绑核）"
+        int "播放任务绑定的 CPU 核（-1 = 不绑核）" if MY_PLAYER_DRIVER_TASK
         default -1
         range -1 1
         help
@@ -69,7 +69,7 @@ menu "MyPlayer 组件配置"
             Stop()/Pause()/Play() 通过任务通知或后台调度唤醒，不受该延时影响。
 
     config MY_PLAYER_BG_TICK_MS
-        int "后台驱动（my-background）的周期节拍（毫秒）"
+        int "后台驱动（my-background）的周期节拍（毫秒）" if MY_PLAYER_DRIVER_BG
         default 5
         range 1 50
         help

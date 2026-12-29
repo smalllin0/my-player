@@ -1,19 +1,6 @@
 # my-player
 
-**对外唯一头文件 `include/my_player.h`**，包含三个类：
 
-| 类 | 职责 |
-|---|---|
-| `MyPlayer` | 单曲流引擎：`my-audio-player` 的带驱动封装，读数据源、喂解码器、推进输出、暂停/恢复/停止、音量同步 |
-| `AudioLibrary` | 本地文件曲库（组件必需部分）：多根目录递归扫描、目录即分类、缓存、检索与随机挑曲 |
-| `AudioPlaylist` | 播放队列与策略（组件必需部分）：队列、循环、随机洗牌、指定路径播放，组合 `MyPlayer` |
-
-`MyPlayer` 层：调用方只需要给一个「数据源」（本地文件、自定义网络流），
-剩下的读数据、喂解码器、推进输出、暂停/恢复/停止、音量同步由组件内部的驱动完成。
-
-默认使用**独立任务驱动**（组件自建一个 FreeRTOS 播放任务）；也可以可选地切到
-**my-background 后台驱动**（不建任务，把「每次推进一小步」投递到 my-background 的共享后台线程，
-由 esp_timer 提供周期节拍）。
 
 ```text
 数据源（FilePlayerSource / 你的 HttpSource / 内存……）
@@ -28,46 +15,22 @@
   AudioSink（I2sSink / 板级 codec 适配层）
 ```
 
-## 定位与边界
-
-| 做 | 不做 |
-|---|---|
-| 默认管理一个独立播放任务（栈 / 优先级 / 核可配）；可选交给 my-background 后台驱动 | 不建网络/TLS 连接：**不依赖任何 HTTP 组件** |
-| 从 `PlayerSource` 拉数据、`Feed`/`Pump` 循环、背压、预缓冲 | 不含混音（双流同时出声，交 `my-audio-mixer`） |
-| `Play/PlayFile/Pause/Resume/Stop/SetVolume` + 状态/错误回调 | `MyPlayer` 不管队列/让路策略（由 `AudioPlaylist` 用 `Pause/Resume/SetVolume` 驱动） |
-| 提供 `FilePlayerSource`（POSIX `fopen/fread`，走 VFS） | 不认识 `AudioCodec`/`AudioService`/`AudioOutput` |
-| 非单例：每个实例独立驱动 + 独立 `StreamPlayer` | 暂不含混音（双流同时出声） |
-
-与 `my-audio-player` 的关系：后者明确「不建任务、要求 `Feed`/`Pump` 同线程」，本组件把
-「驱动 + 数据源 + 状态机」补上，所有 `StreamPlayer` 调用都发生在同一个驱动线程里。
-
 ## 驱动方式
 
-驱动方式由 Kconfig **编译期二选一**（`menuconfig → MyPlayer 组件配置 → 播放驱动方式`），
-`PlayerConfig::driver` 的默认值随之变化，且必须与编译期选中的一致，否则 `Init()` 返回
-`ESP_ERR_NOT_SUPPORTED`：
+驱动方式由 Kconfig **编译期二选一**（`menuconfig → MyPlayer 组件配置 → 播放驱动方式`），`PlayerConfig::driver` 的默认值随之变化，且必须与编译期选中的一致，否则 `Init()` 返回`ESP_ERR_NOT_SUPPORTED`：
 
 | 方式 | Kconfig 符号 | 说明 | 适用 |
-|---|---|---|---|
+|:-:|:-:|---|---|
 | `Driver::kTask`（默认） | `CONFIG_MY_PLAYER_DRIVER_TASK` | 组件首次 `Play` 时创建持久播放任务（栈/优先级/核来自 `task_*` 配置），播放期间独占该任务 | 需要稳定播放节拍、不希望播放受其他后台任务影响 |
-| `Driver::kBackground` | `CONFIG_MY_PLAYER_DRIVER_BG` | 不建任务。每次只推进「一小步」，由 esp_timer 周期（`bg_tick_ms`）把步进投递到 `my-background` 的共享后台线程；暂停/空闲时自动停表，不产生周期唤醒。省下一份任务栈（默认 8 KB） | 资源紧张、已接入 `my-background`、且能接受播放与其他后台任务共享同一条线程 |
+| `Driver::kBackground` | `CONFIG_MY_PLAYER_DRIVER_BG` | 不建任务。每次只推进「一小步」，由 esp_timer 周期（`bg_tick_ms`）把步进投递到 `my-background` 的共享后台线程；暂停/空闲时自动停表，不产生周期唤醒。**节省任务栈**（默认 8 KB） | 资源紧张、已接入 `my-background`、且能接受播放与其他后台任务共享同一条线程 |
 
-**未选中的驱动完全不进编译**：选 `kTask` 时，后台驱动的实现、实例成员以及 `esp_timer` /
-`my-background` 依赖全部编掉；选 `kBackground` 时，独立播放任务的实现（`TaskEntry` /
-`TaskLoop` / `xTaskCreatePinnedToCore` / `task_` / `task_exited_` 等）也全部编掉，只保留
-`freertos` 基础依赖（`WaitForState` 用）。两种配置各自省下对应的代码体积与实例内存。
+`Driver::kBackground` 的限制（因为 `my-background` 是单线程、串行消费、要求 `Run()` 不阻塞）：
 
-`Driver::kBackground` 的约束（因为 `my-background` 是单线程、串行消费、要求 `Run()` 不阻塞）：
-
-- `PlayerSource::Read` 必须尽快返回（建议 ≤ 100 ms 或非阻塞）；`Open()` 也不应长时间阻塞，
-  否则会卡住 `my-background` 上排队的其它任务（HTTP 回调等）。
-- 状态/错误/格式回调在**后台线程**里执行，同样不要阻塞、不要调用控制接口
-  （`Play/Pause/Resume/Stop` 会返回 `ESP_ERR_INVALID_STATE`）；在其它 `my-background`
-  任务里也不要直接调用这四个控制接口（同样返回 `ESP_ERR_INVALID_STATE`，否则等待自身会死锁）。
+- `PlayerSource::Read` 必须尽快返回（建议 ≤ 100 ms 或非阻塞）；`Open()` 也不应长时间阻塞，否则会卡住 `my-background` 上排队的其它任务（HTTP 回调等）。
+- 状态/错误/格式回调在**后台线程**里执行，同样不要阻塞、不要调用控制接口（`Play/Pause/Resume/Stop` 会返回 `ESP_ERR_INVALID_STATE`）；在其它 `my-background`任务里也不要直接调用这四个控制接口（同样返回 `ESP_ERR_INVALID_STATE`，否则等待自身会死锁）。
 - 播放步进本身不会 `vTaskDelay` 死等：无进展的一步立即返回，等下一个 `bg_tick_ms` 节拍。
 - `task_stack` / `task_priority` / `task_core` 在 bg 模式下被忽略。
-- 若宿主工程本身没有定义 `BgLock::mux`（my-background 头只声明未定义），my-player 提供了一个
-  弱定义兜底；宿主已有强定义（如 xiaozhi 的 `application.cc`）时链接器会优先采用强定义。
+- 若宿主工程本身没有定义 `BgLock::mux`（my-background 头只声明未定义），my-player 提供了一个弱定义兜底；宿主已有强定义（如 xiaozhi 的 `application.cc`）时链接器会优先采用强定义。
 
 ```cpp
 MyPlayer::PlayerConfig cfg;
@@ -112,8 +75,7 @@ void stop()
 }
 ```
 
-连续播放多首：上一首自然结束进入 `kEos`（输出设备保持打开），直接再 `PlayFile()` 下一首即可
-衔接；真正不再播放时调用 `Stop()` 关闭设备（避免 I2S 一直输出静音、功放常开）。
+连续播放多首：上一首自然结束进入 `kEos`（输出设备保持打开），直接再 `PlayFile()` 下一首即可衔接；真正不再播放时调用 `Stop()` 关闭设备（避免 I2S 一直输出静音、功放常开）。
 
 ## 自定义数据源（例如 HTTP 流）
 
@@ -133,8 +95,7 @@ private:
 `Read` 的约定（**最关键**）：
 
 - 有数据 → 写进 `buf`，`out = 字节数`，返回 `kData`；
-- 暂时没数据（例如读超时）→ 返回 `kNoData`，驱动稍后重试（kTask：等 `idle_delay_ms`；
-  kBackground：等下一个 `bg_tick_ms` 节拍），**不算结束**；
+- 暂时没数据（例如读超时）→ 返回 `kNoData`，驱动稍后重试（kTask：等 `idle_delay_ms`；kBackground：等下一个 `bg_tick_ms` 节拍），**不算结束**；
 - 读超时建议 ≤ 100 ms（或直接用非阻塞客户端），这样 `Stop()`/`Pause()` 才能及时响应；
 - 流结束 → 返回 `kEof`；出错 → `kError`（会触发 `OnError` 并进入 `kError`）。
 
@@ -164,20 +125,14 @@ s_player.Play(std::make_unique<HttpSource>("http://example.com/stream.mp3"));
    └────────────────── kEos（设备保持打开，可直接再 Play）
 ```
 
-- `Play()` 是**异步**的：返回 `ESP_OK` 仅表示已受理；数据源打不开、格式不支持等通过
-  `OnError` + `kError` 通知。若当前正在播放/暂停，会先同步 `Stop` 上一段再开始。
-- `Stop()` 是**同步**的：等驱动线程关闭设备、释放数据源、状态回到 `kIdle` 后返回
-  （超时 2 s 返回 `ESP_ERR_TIMEOUT`，常见原因是 `PlayerSource::Read` 阻塞太久）。
+- `Play()` 是**异步**的：返回 `ESP_OK` 仅表示已受理；数据源打不开、格式不支持等通过`OnError` + `kError` 通知。若当前正在播放/暂停，会先同步 `Stop` 上一段再开始。
+- `Stop()` 是**同步**的：等驱动线程关闭设备、释放数据源、状态回到 `kIdle` 后返回（超时 2 s 返回 `ESP_ERR_TIMEOUT`，常见原因是 `PlayerSource::Read` 阻塞太久）。
 - `Pause()` / `Resume()` 同步等到 `kPaused` / `kPlaying` 才返回。
-- **回调在驱动线程里执行**（kTask 模式为播放任务，kBackground 模式为 my-background 线程），
-  不要在回调中调用 `Play/Stop/Pause/Resume`（会返回 `ESP_ERR_INVALID_STATE`）；
-  回调里也不要阻塞（例如长时间等待、写 Flash），否则会影响播放节拍；bg 模式下还会卡住其它后台任务。
+- **回调在驱动线程里执行**（kTask 模式为播放任务，kBackground 模式为 my-background 线程），不要在回调中调用 `Play/Stop/Pause/Resume`（会返回 `ESP_ERR_INVALID_STATE`）；回调里也不要阻塞（例如长时间等待、写 Flash），否则会影响播放节拍；bg 模式下还会卡住其它后台任务。
 
 ## 曲库与播放列表
 
-`AudioLibrary` 与 `AudioPlaylist` 是组件**必需部分**（无编译开关），和 `MyPlayer` 一并从
-`my_player.h` 暴露。两者只依赖 POSIX VFS（`opendir`/`fopen`），不认识 SdCard/文件系统类型：
-任何挂载到 VFS 的存储（SD 卡 / SPIFFS / U 盘）只要给绝对路径即可加入曲库，天然支持多个库。
+`AudioLibrary` 与 `AudioPlaylist` 是组件**必需部分**（无编译开关），和 `MyPlayer` 一并从`my_player.h` 暴露。两者只依赖 POSIX VFS（`opendir`/`fopen`），不认识 SdCard/文件系统类型：任何挂载到 VFS 的存储（SD 卡 / SPIFFS / U 盘）只要给绝对路径即可加入曲库，天然支持多个库。
 
 ### AudioLibrary：多目录递归扫描 + 目录即分类
 
@@ -194,18 +149,14 @@ size_t total = 0;
 auto all = lib.AllSongs(&total);       // limit=0 不限制数量，total 为全库真实总数
 ```
 
-- **分类约定**：一个「含音频文件的目录」即一个分类（目录基名作展示名，重名带 `(2)` 后缀），
-  不做 tag 数据库、零元数据成本。`Category::songs` 是该目录直属音频文件数。
+- **分类约定**：一个「含音频文件的目录」即一个分类（目录基名作展示名，重名带 `(2)` 后缀），不做 tag 数据库、零元数据成本。`Category::songs` 是该目录直属音频文件数。
 - **`AllSongs(&total, limit)`**：`limit=0` 表示不限制返回数量，`total_songs` 始终返回全库真实总数。
-- **缓存**：每个根目录扫完写一份隐藏 TSV 缓存（文件名固定为 `AudioLibrary::kCacheName`，
-  即 `.my_player.idx`），开机先加载、失效再重扫。文件头记录「根目录直接子项数」作为失效校验
-  （换卡/增删后自动重扫）；纯文本不依赖 cJSON。
+- **缓存**：每个根目录扫完写一份隐藏 TSV 缓存（文件名固定为 `AudioLibrary::kCacheName`，即 `.my_player.idx`），开机先加载、失效再重扫。文件头记录「根目录直接子项数」作为失效校验（换卡/增删后自动重扫）；纯文本不依赖 cJSON。
 - 递归深度 / 根目录 / 曲目 / 分类上限见下方 Kconfig。
 
 ### AudioPlaylist：队列、随机、指定路径播放
 
-组合一个已 `Init()` 的 `MyPlayer`，所有曲目最终都交给 `MyPlayer::Play` 播放，
-单曲驱动/解码/DMA 输出不重复实现：
+组合一个已 `Init()` 的 `MyPlayer`，所有曲目最终都交给 `MyPlayer::Play` 播放，单曲驱动/解码/DMA 输出不重复实现：
 
 ```cpp
 AudioPlaylist pl(player);
@@ -229,11 +180,8 @@ pl.Pause(); pl.Resume(); pl.SetVolume(80); pl.Stop();
 
 ### 源码结构（按功能拆分）
 
-`src/` 下不把实现堆进一个文件，按职责拆分；内部共享工具放 `audio_library_internal.h`
-（仅本组件 `.cc` 包含，不对外暴露）：
-
-| 文件 | 职责 |
-|---|---|
+| 文件 | 功能 |
+|:-:|---|
 | `my_player.cc` / `my_player_source.cc` | `MyPlayer` 驱动状态机 / `FilePlayerSource` |
 | `audio_library_util.cc` | 路径、归一化、打分、TSV 行读写等纯工具（扩展名判定复用 `my-audio-player` 的 `SupportedAudioExts`） |
 | `audio_library_cache.cc` | TSV 缓存加载/保存（含失效校验） |
@@ -244,7 +192,7 @@ pl.Pause(); pl.Resume(); pl.SetVolume(80); pl.Stop();
 ## 配置项（Kconfig，`MyPlayer 组件配置`）
 
 | 项 | 默认 | 说明 |
-|---|---|---|
+|:-:|:-:|---|
 | `CONFIG_MY_PLAYER_DRIVER` | `TASK` | 驱动方式编译期二选一：`MY_PLAYER_DRIVER_TASK`（默认）或 `MY_PLAYER_DRIVER_BG`；未选中的驱动不进编译 |
 | `CONFIG_MY_PLAYER_TASK_STACK` | 8192 | `kTask` 播放任务栈（字节）。解码在任务栈上做，MP3 建议 ≥ 6144，FLAC/HTTPS 更大 |
 | `CONFIG_MY_PLAYER_TASK_PRIORITY` | 4 | `kTask` 播放任务优先级，别高于录音/识别等实时任务 |
@@ -259,29 +207,16 @@ pl.Pause(); pl.Resume(); pl.SetVolume(80); pl.Stop();
 | `CONFIG_MY_PLAYER_LIBRARY_MAX_CATEGORIES` | 128 | 分类数量上限（有音频文件的目录） |
 | `CONFIG_MY_PLAYER_LIBRARY_SCAN_STACK` / `_PRIORITY` | 4096 / 2 | 后台扫描任务的栈与优先级（低于播放任务） |
 
-`MyPlayer::PlayerConfig` 里这些项都能逐实例覆盖；`input_ring_kb` / `pcm_buf_kb` / `output_format`
-透传给 `my-audio-player`（填 0 用 `my-audio-player` 的 Kconfig 默认）。
+`MyPlayer::PlayerConfig` 里这些项都能逐实例覆盖；`input_ring_kb` / `pcm_buf_kb` / `output_format`透传给 `my-audio-player`（填 0 用 `my-audio-player` 的 Kconfig 默认）。
 
 ## 内存
 
-每个实例：一个 `my-audio-player` 的 ring / PCM 缓冲 / 解码器（MP3 约 40 KB）+ 读暂存区（默认 2 KB）。
-另外：
+每个实例：一个 `my-audio-player` 的 ring / PCM 缓冲 / 解码器（MP3 约 40 KB）+ 读暂存区（默认 2 KB）。另外：
 
 - `kTask`：一个任务栈（默认 8 KB，堆上）+ TCB；
-- `kBackground`：无任务栈；一个 esp_timer（很小）+ `my-background` 节点槽位复用；
-  播放步进与其它后台任务共享 `my-background` 的后台线程。
+- `kBackground`：无任务栈；一个 esp_timer（很小）+ `my-background` 节点槽位复用；播放步进与其它后台任务共享 `my-background` 的后台线程。
 
 多实例（后续双流）时按实例叠加。
-
-### 内存布局
-
-`MyPlayer` 的成员按对齐分组排布：4 字节对齐成员在前，1 字节标量（`bool` / 枚举 / `std::atomic<bool>` 等）集中在后，
-消除原先标量交错导致的 6 处 3 字节对齐空洞。以 32 位 RISC-V（C3）为例：
-
-| 配置 | `sizeof(MyPlayer)` |
-|---|---|
-| `CONFIG_MY_PLAYER_DRIVER_TASK`（原版 268 B） | 228 B |
-| `CONFIG_MY_PLAYER_DRIVER_BG`（原版 268 B） | 244 B |
 
 ## 依赖
 
@@ -291,8 +226,3 @@ dependencies:
   smallin/my-audio-player: ">=0.6.0"
   smallin/my-background: ">=2.1.2"   # 仅 CONFIG_MY_PLAYER_DRIVER_BG 时需要
 ```
-
-曲库/播放列表只用 POSIX VFS + 标准库，不引入 cJSON 等额外外部依赖；`AudioLibrary` 与
-`AudioPlaylist` 为必需部分，随组件无条件编译。
-
-1. FilessOf优化：RAM减少

@@ -20,36 +20,6 @@
 #include "esp_timer.h"
 #endif
 
-/// 本组件对外唯一头文件，包含三个类：
-///   - MyPlayer      ：单曲驱动 + 数据源 + 状态机
-///   - AudioLibrary  ：多目录递归扫描曲库、目录即分类、检索（必需部分）
-///   - AudioPlaylist ：队列、随机、指定路径播放策略（必需部分）
-///
-/// 本组件在 my-audio-player 上补一层「驱动 + 数据源 + 状态机」：
-///
-///     数据源（文件 / HTTP 流 / 内存…）
-///            │  Read()
-///            ▼
-///     驱动线程：Feed() → Pump() → 节拍由 sink 背压 + 驱动等待决定
-///            │
-///            ▼
-///     my-audio-player（解码 + 重采样 + 固定输出格式）
-///            │
-///            ▼
-///     AudioSink（I2S / 板级 codec 适配）
-///
-/// 两种驱动方式（Kconfig 编译期二选一，未选中的驱动不进编译）：
-///   - Driver::kTask（CONFIG_MY_PLAYER_DRIVER_TASK，默认）：组件自建一个 FreeRTOS
-///     播放任务（栈/优先级/核可配），播放期间独占该任务，不与其他组件争执行线程。
-///   - Driver::kBackground（CONFIG_MY_PLAYER_DRIVER_BG）：不建任务，把「每次推进一小步」
-///     调度到 my-background 的共享后台线程上执行，周期节拍由 esp_timer 提供。省下一份
-///     任务栈（默认 8 KB），代价是播放步进与其它后台任务（HTTP 回调等）共享同一条线程。
-///   PlayerConfig::driver 必须与实际编译的驱动一致，否则 Init() 返回 ESP_ERR_NOT_SUPPORTED。
-///
-/// 设计边界：
-///   - 不内置任何网络/TLS 依赖；网络流由调用方实现 PlayerSource 注入。
-///   - 非单例，可同时创建多个实例（后续做双流/混音时由上层组合）。
-
 /// @brief 数据源读取结果
 enum class PlayerSourceStatus : uint8_t {
     kData,      // 读到数据（out_read > 0）
@@ -335,6 +305,9 @@ public:
     bool PlayLibrary(const AudioLibrary& lib, Mode mode = Mode::kSequential);
     bool PlayRandom(const AudioLibrary& lib, size_t count = 0);
 
+    /// @brief 切到队列里的下一首（结束当前曲目但不结束会话）
+    /// @note 队列已到末尾且非循环模式时，播放会话随之结束；单曲循环模式下重播当前曲目
+    bool Next();
     void Stop();
     void Pause();
     void Resume();

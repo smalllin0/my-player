@@ -150,6 +150,20 @@ bool AudioPlaylist::PlayRandom(const AudioLibrary& lib, size_t count)
     return PlayFiles(lib.RandomSongs(count), Mode::kShuffle, false);
 }
 
+/// @brief 切到下一首
+/// @note 只让 MyPlayer 进入 kIdle，PolicyLoop 的内层循环看到 kIdle 会结束当前曲目、
+///       外层 TakeNext 自动取队列下一首；stop_req_ / 队列 / 策略任务都不动。
+bool AudioPlaylist::Next()
+{
+    if (!playing_.load()) return false;
+
+    // 若在暂停（用户暂停或 gate 让路）中被切歌，先清掉暂停态：
+    // 否则策略任务会停在 ApplyPause 分支等不到状态变化。
+    user_pause_.store(false);
+    paused_.store(false);
+    return player_.Stop() == ESP_OK;
+}
+
 /// @brief 停止播放
 void AudioPlaylist::Stop()
 {

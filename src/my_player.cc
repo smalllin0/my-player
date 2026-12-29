@@ -614,9 +614,14 @@ MyPlayer::StepResult MyPlayer::SessionStep()
         SetState(State::kPlaying);
     }
 
+    // 本轮是否有推进（送入 ring 或写出 sink 的字节）。sink/ring 满属正常背压，
+    // 本轮什么都不动时返回 kIdle，让驱动器按节拍/空闲间隔再来，避免忙等空转。
+    bool progressed = false;
+
     // 1. 将上次 ring 的喂完
     if (rx_off_ < rx_len_) {
         const size_t written = player_.Feed(rx_buf_.data() + rx_off_, rx_len_ - rx_off_);
+        if (written > 0) progressed = true;
         rx_off_ += written;
         if (rx_off_ >= rx_len_) {
             rx_off_ = 0;
@@ -634,6 +639,7 @@ MyPlayer::StepResult MyPlayer::SessionStep()
             if (st == PlayerSourceStatus::kData && got > 0) {
                 got = std::min(got, cap);
                 const size_t written = player_.Feed(rx_buf_.data(), got);
+                if (written > 0) progressed = true;
                 if (written < got) {
                     rx_off_ = written;
                     rx_len_ = got;
@@ -662,10 +668,11 @@ MyPlayer::StepResult MyPlayer::SessionStep()
         }
     }
 
-    // 5. 解码泵推（sink 非阻塞写入，写满由下一轮/下一节拍继续）
+    // 5. 解码泵推（sink 非阻塞写入，写不进的部分由解码器保留、下一拍按背压续写）
     size_t pumped = 0;
     if (prebuffer_done_) {
         pumped = player_.Pump();
+        if (pumped > 0) progressed = true;
         const StreamPlayer::State ps = player_.state();
         if (ps == StreamPlayer::State::kEos) {
             // 自然播完：不关输出设备（保持 kEos），下一段 Play 可直接衔接
@@ -683,9 +690,8 @@ MyPlayer::StepResult MyPlayer::SessionStep()
         }
     }
 
-    // 6. 本轮既没有输出也没有待喂数据：由驱动器决定是否进入空闲状态
-    const bool idle = (pumped == 0) && (rx_off_ == rx_len_) && !eof_;
-    return idle ? StepResult::kIdle : StepResult::kBusy;
+    // 6. 本轮没有任何推进（sink/ring 满形成背压，或源暂无数据）：返回空闲等下一拍
+    return progressed ? StepResult::kBusy : StepResult::kIdle;
 }
 
 /// @brief 取消播放会话
