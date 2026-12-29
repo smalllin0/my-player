@@ -1,0 +1,8 @@
+version: "0.2.0"
+description: "流式音频播放器"
+license: "Apache-2.0"
+repository: "https://github.com/smalllin0/my-player.git"
+dependencies:
+  idf: ">=5.4"
+  smallin/my-audio-player: ">=0.7.0"
+  smallin/my-background: ">=2.1.2"   # 仅 CONFIG_MY_PLAYER_DRIVER_BG 时需要

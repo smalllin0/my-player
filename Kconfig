@@ -1,0 +1,123 @@
+menu "MyPlayer 组件配置"
+
+    choice MY_PLAYER_DRIVER
+        prompt "播放驱动方式（编译期二选一）"
+        default MY_PLAYER_DRIVER_TASK
+        help
+            编译期只编入选中的那一种驱动，另一种驱动的实现、实例成员与依赖都不参与
+            编译，以减小固件体积与每个实例的内存。若 Init() 传入的
+            PlayerConfig::driver 与此处选择不一致，会返回 ESP_ERR_NOT_SUPPORTED。
+
+        config MY_PLAYER_DRIVER_TASK
+            bool "独立播放任务（Driver::kTask）"
+            help
+                组件首次 Play 时创建独立 FreeRTOS 播放任务，节拍稳定、不与其他后台
+                任务争用执行线程；代价是一份任务栈（task_stack）与 TCB。
+
+        config MY_PLAYER_DRIVER_BG
+            bool "共享后台线程（Driver::kBackground）"
+            help
+                不建任务，把「每次推进一小步」调度到 my-background 的共享后台线程，
+                由 esp_timer 提供周期节拍（bg_tick_ms）。省下一份任务栈，代价是播放
+                步进与其它后台任务共享同一条线程，彼此不能阻塞。
+    endchoice
+
+    config MY_PLAYER_TASK_STACK
+        int "播放任务栈大小（字节）"
+        default 8192
+        range 4096 65536
+        help
+            解码（esp_audio_codec）跑在播放任务栈上。
+            MP3 建议 ≥ 6144；FLAC 或自定义数据源（例如 HTTPS 拉流）建议 ≥ 8192 或更大。
+
+    config MY_PLAYER_TASK_PRIORITY
+        int "播放任务优先级"
+        default 4
+        range 0 24
+        help
+            播放任务每轮 Feed/Pump 会阻塞等 DMA 输出，优先级不宜高于宿主工程里
+            对实时性更敏感的任务（如录音、语音识别）。
+
+    config MY_PLAYER_TASK_CORE
+        int "播放任务绑定的 CPU 核（-1 = 不绑核）"
+        default -1
+        range -1 1
+        help
+            仅双核芯片（ESP32 / ESP32-S3 等）有意义；单核芯片（C3 等）保持 -1 或 0。
+
+    config MY_PLAYER_PUMP_SLICE_MS
+        int "单次 Pump 最多输出音频时长（毫秒）"
+        default 20
+        range 5 30
+        help
+            必须不大于 my-audio-player 的 DMA 缓冲时长（默认 6×240 帧，44.1kHz 下约 32 ms），
+            否则输出会断续。
+
+    config MY_PLAYER_READ_CHUNK_BYTES
+        int "单次向数据源读取的字节数"
+        default 2048
+        range 256 8192
+        help
+            也是播放任务持有的读暂存区大小（堆上分配一份）。
+
+    config MY_PLAYER_IDLE_DELAY_MS
+        int "数据源暂无数据时的轮询间隔（毫秒）"
+        default 5
+        range 1 100
+        help
+            数据源返回 kNoData 时驱动休眠这么久再重试。
+            Stop()/Pause()/Play() 通过任务通知或后台调度唤醒，不受该延时影响。
+
+    config MY_PLAYER_BG_TICK_MS
+        int "后台驱动（my-background）的周期节拍（毫秒）"
+        default 5
+        range 1 50
+        help
+            仅在 Driver::kBackground 下生效：每隔这么久向 my-background 投递一次
+            「推进一小步」（读源 + Feed + Pump）。暂停/空闲时定时器会自动停掉，不产生周期唤醒。
+            调大省 CPU、占后台线程频次低，但推流/DMA 回填不及时可能导致断续；
+            必须明显小于 DMA 缓冲时长（默认约 32 ms）。
+
+    config MY_PLAYER_LIBRARY_SCAN_DEPTH
+        int "曲库递归扫描最大深度"
+        default 4
+        range 1 8
+        help
+            从每个曲库根目录向下递归的最大层数；1 表示只扫根目录本身。
+
+    config MY_PLAYER_LIBRARY_MAX_ROOTS
+        int "曲库根目录数量上限"
+        default 8
+        range 1 32
+        help
+            支持 AddRoot() 添加多个根目录（如多张卡 / 多个音乐分区）。
+
+    config MY_PLAYER_LIBRARY_MAX_FILES
+        int "曲库曲目总数上限"
+        default 4096
+        range 256 32768
+        help
+            所有根目录合计收录的音频文件上限，用于限制索引内存占用。
+
+    config MY_PLAYER_LIBRARY_MAX_CATEGORIES
+        int "曲库分类数量上限"
+        default 128
+        range 8 512
+        help
+            分类即「有音频文件的目录」，重名目录展示名带 (2) 后缀消歧。
+
+    config MY_PLAYER_LIBRARY_SCAN_STACK
+        int "扫描任务栈大小（字节）"
+        default 4096
+        range 2048 16384
+        help
+            异步扫描在独立任务里做，避免阻塞调用线程。
+
+    config MY_PLAYER_LIBRARY_SCAN_PRIORITY
+        int "扫描任务优先级"
+        default 2
+        range 0 24
+        help
+            应低于播放任务优先级，避免扫描抢占 DMA 输出导致断续。
+
+endmenu
