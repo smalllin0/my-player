@@ -71,6 +71,7 @@ private:
 /// @note 回调（OnState / OnError / OnFormat）在驱动线程中执行
 ///          （kTask 模式为播放任务；kBackground 模式为 my-background 后台线程），
 ///          不要在回调里调用 Play()/Stop()/Pause()/Resume()（会返回 ESP_ERR_INVALID_STATE），
+///          要下发请求请用非阻塞的 RequestPlay()/RequestStop()/RequestPause()；
 ///          也不要长时间阻塞（会卡住播放节拍，bg 模式下还会卡住其它后台任务）。
 class MyPlayer {
 public:
@@ -125,6 +126,13 @@ public:
     esp_err_t Pause();
     esp_err_t Resume();
     esp_err_t Stop();
+    /// @name 非阻塞请求接口
+    /// @note 只提交请求并唤醒驱动线程，不等待状态到位；可在任意线程调用（含驱动线程 / bg 回调）。
+    ///       状态由驱动线程异步推进，调用方按节拍轮询 state() 观察结果。
+    ///       RequestPlay 仅在上一段已结束（kIdle / kEos / kError）时受理，否则返回 ESP_ERR_INVALID_STATE。
+    esp_err_t RequestPlay(std::unique_ptr<PlayerSource> source, StreamType type = StreamType::kAuto);
+    esp_err_t RequestStop();
+    esp_err_t RequestPause(bool pause);
     void    SetVolume(uint8_t percent);
     uint8_t Volume() const;
     State state() const { return state_.load(); }
@@ -179,6 +187,7 @@ private:
     mutable std::mutex cb_mutex_;                       // 回调保护
     std::unique_ptr<PlayerSource> session_source_;      // 当前正在播放的数据源
     std::unique_ptr<PlayerSource> source_;              // 播放源，Play() 设置、驱动线程接管
+    std::atomic<PlayerSource*>    req_source_{nullptr}; // 非阻塞 RequestPlay() 暂存的源，驱动线程 BeginSession 接管
     size_t       rx_off_            = 0;                // 读取偏移
     size_t       rx_len_            = 0;                // 缓冲区大小
     esp_err_t    stream_err_        = ESP_OK;           // 底层流错误代码
@@ -194,7 +203,7 @@ private:
     esp_timer_handle_t    bg_timer_ = nullptr;            // 时钟句柄
 #endif
 
-    bool                    initialized_ = false;         // 初始化标志
+    std::atomic<bool>       initialized_{false};         // 初始化标志（Request* 在锁外读取）
     bool                    session_active_ = false;      // 会话是否在进行中
     bool                    eof_               = false;   // 是否到达流末尾（Read 返回 kEof）
     bool                    finish_sent_       = false;   // 流是否发送完毕
@@ -265,6 +274,8 @@ public:
                               size_t* total_matches = nullptr) const;
     std::vector<Match> AllSongs(size_t* total_songs = nullptr, size_t limit = 0) const;
     std::vector<std::string> RandomSongs(size_t count) const;
+    /// @brief 流式遍历全库曲目路径（不建中间列表、每条不构造 string）；回调返回 false 提前结束
+    bool ForEachSongPath(const std::function<bool(const char* path)>& cb) const;
     static bool IsAudioFile(const std::string& path);
     static const char* const* AudioExtensions();
 
@@ -322,12 +333,39 @@ public:
     size_t QueueSize() const;
 
 private:
+#if CONFIG_MY_PLAYER_DRIVER_BG
+    /// @brief 策略步阶段（仅 bg 线程读写）
+    enum class Stage : uint8_t {
+        kNext,      // 取下一首并 RequestPlay
+        kPlaying,   // 当前曲目在播，轮询状态 / 闸门 / 暂停
+        kStopping,  // 已 RequestStop，等驱动线程回 kIdle 再取下一首
+    };
+    struct PolicyStepTask;  // my-background 任务节点（定义在 .cc）
+    static void PolicyTimerCb(void* arg);
+    bool CreatePolicyTimer();
+    void SchedulePolicyStep();
+    void OnPolicyStepRun(uint32_t gen);
+    void OnPolicyStepGone(uint32_t gen);
+    void PolicyStep();
+    void PollPause(bool want);
+    void FinishSession();
+    void StartPolicyTick();
+    void StopPolicyTick();
+#else
     static void PolicyTaskEntry(void* arg);
     void PolicyLoop();
+#endif
     bool TakeNext(std::string& out);
     void ResetSession();
     void ApplyPause(bool want);
     bool GateOpen() const { return playback_gate_ ? playback_gate_() : true; }
+    // 队列内部操作：均要求已持 queue_mutex_
+    bool        AppendPathLocked(const char* path);
+    void        ClearQueueLocked();
+    void        ShuffleOrderLocked();
+    const char* PathBySlotLocked(uint32_t slot) const;
+    /// 队列已填好、会话已重置后启动策略执行（调用方持 session_mutex_）
+    bool StartRun(size_t count);
 
     MyPlayer&                   player_;
     std::function<bool()>       playback_gate_;
@@ -335,10 +373,28 @@ private:
     std::function<void()>       on_playback_start_;
     mutable std::mutex          queue_mutex_;
     std::mutex                  session_mutex_;
-    std::vector<std::string>    queue_;                 // 播放队列
+    // 播放队列：紧凑存储，所有路径拼进一段 blob（4000 首仅一块，>1024B 自然落 PSRAM），
+    // 索引只用 4B offset + 4B 顺序号，避免整库拆成上千个 std::string 小对象挤进内部 DRAM
+    std::string                 queue_blob_;            // 路径拼接，每条以 '\0' 结尾
+    std::vector<uint32_t>       queue_offsets_;         // 槽位 -> blob 起始偏移
+    std::vector<uint32_t>       queue_order_;           // 播放顺序（槽位下标）
+    size_t                      queue_cursor_{0};       // 当前播放位置（queue_order_ 下标）
     std::string                 current_;               // 当前播放文件
-    size_t                      queue_index_{0};        // 当前播放文件在队列中的位置
+#if CONFIG_MY_PLAYER_DRIVER_BG
+    // 策略节拍：esp_timer 周期把「策略步」投递到 my-background 共享线程（不建任务）
+    mutable std::mutex          bg_mutex_;              // 投递保护 bg_stopping_ / bg_gen_
+    std::atomic<uint32_t>       bg_queued_gen_{0};      // 已投递、未运行的 step
+    std::atomic<int>            bg_inflight_{0};        // 已投递的节点数（含运行中）
+    uint32_t                    bg_gen_{0};             // step 编号
+    std::atomic<bool>           bg_stopping_{false};    // 析构中，禁投 step
+    esp_timer_handle_t          policy_timer_{nullptr}; // 50ms 策略节拍
+    std::atomic<bool>           policy_tick_running_{false}; // 节拍是否在跑
+    Stage                       stage_{Stage::kNext};   // 当前阶段（仅 bg 线程写）
+    bool                        session_started_{false};// 开播回调是否已发（仅 bg 线程写）
+    std::string                 path_;                  // 当前曲目路径（仅 bg 线程写，日志用）
+#else
     std::atomic<TaskHandle_t>   task_{nullptr};
+#endif
 
     std::atomic<uint8_t>    mode_{static_cast<uint8_t>(Mode::kSequential)};
     std::atomic<uint8_t>    volume_{80};

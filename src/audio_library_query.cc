@@ -205,6 +205,14 @@ std::vector<AudioLibrary::Match> AudioLibrary::AllSongs(size_t* total_songs, siz
     return out;
 }
 
+/// @brief 流式遍历全库曲目路径；不构建列表，回调直接拿缓存行里的 char*
+bool AudioLibrary::ForEachSongPath(const std::function<bool(const char* path)>& cb) const
+{
+    if (!cb) return false;
+    std::lock_guard<std::mutex> lock(mtx_);
+    return audio_lib::ForEachSong(roots_, cb);
+}
+
 /// @brief 从全库中随机获取 count 个歌曲
 std::vector<std::string> AudioLibrary::RandomSongs(size_t count) const
 {

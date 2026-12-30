@@ -119,7 +119,7 @@ namespace audio_lib {
 
     /// @brief 流式遍历所有根缓存的曲目行；回调 (path：音频文件绝对路径)，返回 false 提前结束
     /// @return 所有根缓存均有效返回 true；任一根失效返回 false
-    bool ForEachSong(const std::vector<std::string>& roots, const std::function<bool(const std::string& path)>& cb)
+    bool ForEachSong(const std::vector<std::string>& roots, const std::function<bool(const char* path)>& cb)
     {
         if (AudioLibrary::kCacheName == nullptr || AudioLibrary::kCacheName[0] == '\0' || roots.empty()) {
             return false;

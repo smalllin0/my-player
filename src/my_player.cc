@@ -111,6 +111,10 @@ MyPlayer::~MyPlayer()
         source_->Close();
         source_.reset();
     }
+    // 未及被驱动线程接手的 RequestPlay 源（已停投递，不会再有 step 取走）
+    if (PlayerSource* raw = req_source_.exchange(nullptr, std::memory_order_acquire)) {
+        delete raw;
+    }
     // player_ 的析构会再 Stop() 一次（幂等）并释放缓冲
 }
 
@@ -318,6 +322,54 @@ esp_err_t MyPlayer::Stop()
     return WaitForState(State::kIdle, kStartStopTimeoutMs) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
+// ------------------------------------------------------------
+// 非阻塞请求接口：只置请求 + 唤醒驱动线程，不等状态到位
+// 供驱动线程自身（bg 回调 / 策略步）调用：不能用 api_mutex_，否则会和外部
+// 同步接口在 WaitForState 里持锁等待互相卡死
+// ------------------------------------------------------------
+
+/// @brief 非阻塞提交播放请求
+/// @note 仅上一段已结束（kIdle / kEos / kError）时受理；忙时返回 ESP_ERR_INVALID_STATE，调用方按节拍重试
+esp_err_t MyPlayer::RequestPlay(std::unique_ptr<PlayerSource> source, StreamType type)
+{
+    if (source == nullptr)        return ESP_ERR_INVALID_ARG;
+    if (!initialized_.load())     return ESP_ERR_INVALID_STATE;
+
+    const State cur = state_.load();
+    if (cur == State::kStarting || cur == State::kPlaying || cur == State::kPaused) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (req_source_.load() != nullptr) {
+        return ESP_ERR_INVALID_STATE;   // 上一份请求还没被驱动线程接手
+    }
+    start_type_.store(type);
+    req_source_.store(source.release(), std::memory_order_release);
+    stop_req_.store(false);
+    pause_req_.store(false);
+    state_.store(State::kStarting);
+    pending_play_.store(true);
+    WakeDriver();
+    return ESP_OK;
+}
+
+/// @brief 非阻塞请求停止：驱动线程异步关输出设备并回到 kIdle
+esp_err_t MyPlayer::RequestStop()
+{
+    if (!initialized_.load())   return ESP_ERR_INVALID_STATE;
+    stop_req_.store(true);
+    WakeDriver();
+    return ESP_OK;
+}
+
+/// @brief 非阻塞请求暂停 / 恢复：驱动线程异步在 kPlaying / kPaused 之间切换
+esp_err_t MyPlayer::RequestPause(bool pause)
+{
+    if (!initialized_.load())   return ESP_ERR_INVALID_STATE;
+    pause_req_.store(pause);
+    WakeDriver();
+    return ESP_OK;
+}
+
 /// @brief 设置软件音量
 /// @param percent [0, 100]
 void MyPlayer::SetVolume(uint8_t percent)
@@ -513,6 +565,16 @@ MyPlayer::StepResult MyPlayer::StepOnce()
 {
     // 1. 新播放请求处理
     if (pending_play_.exchange(false)) {
+        if (stop_req_.load()) {
+            // 请求已被停止取消（还没真正开播）：丢弃源，直接回空闲，不再 BeginSession 白开一次源
+            stop_req_.store(false);
+            source_.reset();
+            if (PlayerSource* raw = req_source_.exchange(nullptr, std::memory_order_acquire)) {
+                delete raw;
+            }
+            SetState(State::kIdle);
+            return StepResult::kEnded;
+        }
         if (BeginSession()) return SessionStep();
         // 打开/启动失败已进入 kError；若期间还有 Stop 请求，继续走下面的空闲 stop 分支
     }
@@ -539,7 +601,18 @@ bool MyPlayer::BeginSession()
 {
     EmitStateCallback(State::kStarting);
 
-    session_source_ = std::move(source_);
+    // 播放源两个入口：同步 Play() 放 source_（api_mutex_ 保护）；非阻塞 RequestPlay() 放无锁槽
+    if (source_ != nullptr) {
+        session_source_ = std::move(source_);
+        if (PlayerSource* stale = req_source_.exchange(nullptr, std::memory_order_acquire)) {
+            ESP_LOGW(TAG, "丢弃被同步 Play 覆盖的 RequestPlay 源");
+            delete stale;
+        }
+    } else if (PlayerSource* raw = req_source_.exchange(nullptr, std::memory_order_acquire)) {
+        session_source_.reset(raw);
+    } else {
+        session_source_.reset();
+    }
     rx_off_         = 0;
     rx_len_         = 0;
     eof_            = false;

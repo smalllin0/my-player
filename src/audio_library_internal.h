@@ -17,7 +17,7 @@ namespace audio_lib {
     bool ForEachCategory(const std::vector<std::string>& roots,
                          const std::function<bool(const std::string& path,
                                                   const std::string& name, size_t songs)>& cb);
-    bool ForEachSong(const std::vector<std::string>& roots, const std::function<bool(const std::string& path)>& cb);
+    bool ForEachSong(const std::vector<std::string>& roots, const std::function<bool(const char* path)>& cb);
 
     bool HasAudioExt(const std::string& name);
     std::string StemOf(const std::string& path);
